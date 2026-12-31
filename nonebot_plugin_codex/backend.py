@@ -46,11 +46,15 @@ class Sessions(Protocol):
 
 async def session_pages(store: Sessions) -> AsyncIterator[list[Session]]:
     cursor = None
+    seen = set()
     while True:
         rows, cursor = await store.list_sessions(cursor)
+        if cursor and cursor in seen:
+            raise RuntimeError("repeated session cursor")
         yield rows
         if not cursor:
             return
+        seen.add(cursor)
 
 
 @runtime_checkable

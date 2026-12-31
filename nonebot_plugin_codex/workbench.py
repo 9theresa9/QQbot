@@ -93,17 +93,19 @@ class Workbench:
             raise ValueError("file outside allowlist")
         return path
 
-    async def prepare(self, project, name, request):
+    async def prepare(self, project, name, request, *, backend=None):
         path = self.file(project, name)
         before = path.read_bytes()
         source = before.decode("utf-8")
         normalized = source.replace("\r\n", "\n")
         if SENSITIVE.search(request) or "\0" in source:
             return "请勿提交密钥或二进制内容。"
-        if self.backend is None:
+        if backend is None:
+            backend = self.backend
+        if backend is None:
             patch = await propose(normalized, request)
-        elif isinstance(self.backend, IsolatedEdit):
-            patch = await self.backend.propose(normalized, request)
+        elif isinstance(backend, IsolatedEdit):
+            patch = await backend.propose(normalized, request)
         else:
             return "当前后端不支持隔离编辑，未修改文件。"
         old, new = patch["old"], patch["new"]
@@ -166,7 +168,7 @@ class Workbench:
             and self.board.data["requests"].get(ticket, {}).get("state") == "待审核"
         )
 
-    async def review(self, cmd, ticket):
+    async def review(self, cmd, ticket, *, backend=None):
         if not self.board:
             return "尚未关联群聊。"
         if cmd == "/修改申请":
@@ -184,7 +186,7 @@ class Workbench:
                     f"{row['project']}/{row['file']}\n{row['request']}")
         self.pending = None
         board = self.board
-        reply = await self.prepare(row["project"], row["file"], row["request"])
+        reply = await self.prepare(row["project"], row["file"], row["request"], backend=backend)
         if self.pending:
             if board is not self.board or not self.reviewable(ticket):
                 self.pending = None
@@ -198,7 +200,7 @@ class Workbench:
         parts = text.split(maxsplit=3)
         cmd = parts[0]
         if cmd in {"/修改申请", "/查看申请", "/预览申请", "/拒绝申请"}:
-            return await self.review(cmd, parts[1] if len(parts) == 2 else "")
+            return await self.review(cmd, parts[1] if len(parts) == 2 else "", backend=client)
         if cmd == "/项目列表":
             return (
                 "已开放项目：" + "、".join(self.projects)
@@ -236,7 +238,7 @@ class Workbench:
         if cmd == "/修改" and len(parts) == 4:
             self.pending = None
             try:
-                return await self.prepare(project, parts[2], parts[3])
+                return await self.prepare(project, parts[2], parts[3], backend=client)
             except (ValueError, KeyError, OSError, TypeError):
                 return "未生成修改，请核对文件清单、编码和改动要求。"
         return "命令格式不正确，请发送 /项目列表 查看用法。"

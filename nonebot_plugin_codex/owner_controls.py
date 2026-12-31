@@ -83,6 +83,8 @@ async def control(text, config, authorized, *, sessions: Sessions | None = None)
     if config.get("share_sessions") is True:
         match = re.fullmatch(r"(?:/查看会话|(?:请|帮我)?查看会话)\s*([a-fA-F0-9]{12})(?:\s+([1-9]\d?))?(?:\s+([1-9]\d?))?", text)
         if match:
+            if not authorized():
+                return None
             code, turn, page = match.groups()
             async with asyncio.timeout(18):
                 options = {} if sessions is None else {"sessions": sessions}

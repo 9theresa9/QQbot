@@ -30,7 +30,8 @@ class GroupClient(CodexGroup):
                         report = await task.execute(self, sessions)
                     except (OSError, ValueError, RuntimeError, KeyError, TypeError):
                         return "项目任务未完成，请检查项目文件是否变化或执行环境是否可用。"
-                    if owner_query and not owner_query.authorized():
+                    authorized = getattr(task, "authorized", None)
+                    if authorized is not None and not authorized():
                         return "授权已变更。"
                     if project_job and project_job.root.name == "nonebot-plugin-codex":
                         report = "机器人独立源码副本，未部署。\n" + report
@@ -78,11 +79,13 @@ async def service_status(root, client: Backend | None = None):
     try:
         async with asyncio.timeout(4):
             if client is not None:
-                backend = await client.status()
+                # This command is visible to all approved members, not just the owner.
+                await client.status()
+                backend = "可连接"
             else:
                 async with session_scope(None, connector=connect):
                     backend = "可连接"
-    except (OSError, RuntimeError, TimeoutError, ValueError):
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError):
         backend = "暂时无法连接"
     gateway = "已连接" if online else "连接状态未知"
     name = "Codex" if client is None else "后端"

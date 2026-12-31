@@ -1,6 +1,7 @@
 """Contract tests use no Codex process, account or daemon."""
 
 import asyncio
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -9,10 +10,12 @@ from unittest.mock import AsyncMock, patch
 
 from nonebot_plugin_codex.backend import Backend, Session, Turn, session_code
 from nonebot_plugin_codex.chat import Chat
-from nonebot_plugin_codex.group_thread import GroupClient
+from nonebot_plugin_codex.group_thread import GroupClient, service_status
 from nonebot_plugin_codex.groups import Groups
 from nonebot_plugin_codex.native import CodexSessions
 from nonebot_plugin_codex.owner_controls import control, list_sessions
+from nonebot_plugin_codex.owner_projects import OwnerQuery
+from nonebot_plugin_codex.workbench import Workbench
 
 
 class MemoryBackend:
@@ -102,6 +105,67 @@ class BackendTests(IsolatedAsyncioTestCase):
         self.assertNotIn("第二轮", answer)
         self.assertIsNone(await control(command, config, lambda: False, sessions=backend))
 
+    async def test_reset_excludes_new_turns_and_timeout_releases_chat(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def reset():
+            started.set()
+            await release.wait()
+
+        with patch.object(self.backend, "reset", reset):
+            task = asyncio.create_task(self.chat.handle("1", "/新对话"))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                self.assertIn("上一条", await self.chat.handle("2", "并发提交"))
+                self.assertIsNone(await self.backend.resume())
+            finally:
+                release.set()
+                await task
+            release.clear()
+            with patch("nonebot_plugin_codex.chat.CONTROL_TIMEOUT", 0.03):
+                reply = await asyncio.wait_for(self.chat.handle("3", "/新对话"), 1)
+            self.assertIn("超时", reply)
+            self.assertIsNone(self.chat.job)
+        self.assertIn("恢复", await self.chat.handle("4", "恢复"))
+
+    async def test_workbench_cannot_fall_back_to_codex_for_an_injected_backend(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "demo.py").write_text("value = 1")
+            manifest = root / "projects.json"
+            manifest.write_text(json.dumps({"demo": {"root": tmp, "files": ["demo.py"]}}))
+            self.chat.workbench = Workbench(manifest)
+            with patch("nonebot_plugin_codex.workbench.propose") as default:
+                reply = await self.chat.handle("1", "/修改 demo demo.py 修改数值")
+                default.assert_not_awaited()
+            self.assertIn("不支持隔离编辑", reply)
+            self.assertIsNone(self.chat.workbench.pending)
+
+    async def test_revoked_access_does_not_query_sessions(self):
+        with patch.object(self.backend, "list_sessions") as listing:
+            reply = await control("/查看会话 123456abcdef", {"share_sessions": True},
+                                  lambda: False, sessions=self.backend)
+            listing.assert_not_awaited()
+            self.assertIsNone(reply)
+
+    async def test_repeated_cursor_fails_without_looping(self):
+        with patch.object(self.backend, "list_sessions", side_effect=[
+            ([], "same"), ([], "same"),
+        ]) as listing:
+            with self.assertRaisesRegex(RuntimeError, "cursor"):
+                await list_sessions(3, sessions=self.backend)
+            self.assertEqual(listing.await_count, 2)
+
+    async def test_sessions_without_a_directory_do_not_hide_matching_tasks(self):
+        root = Path.cwd()
+        query = OwnerQuery("任务状态", {"demo": str(root)}, "demo", root,
+                           lambda: True, allow_tasks=True)
+        rows = [Session("other", "idle"), Session("matching", "active", cwd=str(root))]
+        with patch.object(self.backend, "list_sessions", return_value=(rows, None)):
+            reply = await query.task_report(self.backend)
+        self.assertIn("1 个正在执行", reply)
+        self.assertNotIn("other", reply)
+
     async def test_progress_and_stop_are_scoped_to_the_current_turn(self):
         self.backend.release.clear()
         reported = asyncio.Event()
@@ -183,6 +247,12 @@ class BackendTests(IsolatedAsyncioTestCase):
         self.assertIn("未能获取回复", await self.chat.handle("3", "检查", project_job=job))
         self.assertIsNone(await self.backend.resume())
 
+    async def test_service_probe_does_not_publish_backend_status_text(self):
+        with TemporaryDirectory() as tmp, patch.object(self.backend, "status", return_value="private title"):
+            reply = await service_status(Path(tmp), self.backend)
+        self.assertIn("可连接", reply)
+        self.assertNotIn("private title", reply)
+
     async def test_group_checks_sensitive_content_before_paging(self):
         with patch.object(self.backend, "send", return_value="字" * 920 + "token=example"):
             reply = await self.chat.handle("1", "问题", source="成员")
@@ -210,6 +280,41 @@ class CodexContractTests(IsolatedAsyncioTestCase):
                          Turn("running", question="问题"))
         with self.assertRaises(ValueError):
             await store.read_session("visible", turn=0)
+
+    async def test_resume_does_not_create_a_group_thread_after_reset(self):
+        with TemporaryDirectory() as tmp, patch("nonebot_plugin_codex.group_thread.connect") as connect:
+            client = GroupClient(Path(tmp))
+            client.state.write_text("old")
+            rpc = AsyncMock()
+
+            async def open_connection():
+                client.reset()
+                return rpc
+
+            connect.return_value.__aenter__.side_effect = open_connection
+            self.assertIsNone(await client.resume())
+            rpc.call.assert_not_awaited()
+
+    async def test_worker_requires_explicit_isolation(self):
+        with TemporaryDirectory() as tmp:
+            client = GroupClient(Path(tmp))
+            rpc = AsyncMock()
+            rpc.call.return_value = {"thread": {"id": "temporary"}, "isolatedDynamicTools": "false"}
+            with self.assertRaisesRegex(RuntimeError, "not isolated"):
+                await client.worker(CodexSessions(rpc), "base", "instructions")
+            rpc.call.assert_awaited_once()
+
+    async def test_project_report_revoked_before_sync(self):
+        job = SimpleNamespace(execute=AsyncMock(return_value="private report"), authorized=lambda: False)
+        with (TemporaryDirectory() as tmp,
+              patch("nonebot_plugin_codex.group_thread.connect") as connect,
+              patch.object(GroupClient, "attach", return_value="group"),
+              patch("nonebot_plugin_codex.group_thread.run_turn") as respond):
+            rpc = connect.return_value.__aenter__.return_value
+            rpc.call.return_value = {"thread": {"status": {"type": "idle"}}}
+            reply = await GroupClient(Path(tmp)).send("问题", project_job=job)
+            self.assertIn("授权已变更", reply)
+            respond.assert_not_awaited()
 
     async def test_group_interrupt_targets_only_its_own_turn(self):
         entered = asyncio.Event()

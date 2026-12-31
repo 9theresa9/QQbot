@@ -308,13 +308,18 @@ class Groups:
             ) + ("\n/任务状态 项目、/任务明细 项目 查询本机 Codex。私聊 /会话列表 获取编号，群内 /查看会话 编号 全群可见。" if config.get("share_sessions") else "")
         if projects and text in {"/项目列表", "有哪些项目", "查看项目列表", "列出所有项目"}:
             return "本人可操作：" + "、".join(projects) + "。StarHub 对应 gateway-demo。"
+
+        def authorized():
+            return self.allowed.get(code) == [group, sender] and self.owner_config(sender) == config
+
         if config and ("服务" in text or "查看会话" in text):
             if "重启服务" in text and self.busy():
                 return "有群聊任务在运行，请稍后再重启。"
             try:
-                result = await control(text, config, lambda: (
-                    self.allowed.get(code) == [group, sender] and self.owner_config(sender) == config
-                ), sessions=self.group_client() if self.backend_factory is not None else None)
+                sessions = self.group_client() if self.backend_factory is not None else None
+                result = await control(text, config, authorized, sessions=sessions)
+                if not authorized():
+                    return None
             except (RuntimeError, OSError, ValueError, KeyError, TypeError):
                 return "操作未完成，请核对服务状态或会话编号。"
             if result is not None:
@@ -368,9 +373,6 @@ class Groups:
             if isinstance(job, str):
                 return job
         elif projects and (status_cmd or (isinstance(client, IsolatedWork) and not text.startswith("/"))):
-            def authorized():
-                return self.allowed.get(code) == [group, sender] and self.owner_config(sender) == config
-
             if status_cmd and text != cmd:
                 names = self.exact_project(text.split(maxsplit=1)[1], projects)
             else:
@@ -394,14 +396,18 @@ class Groups:
                     return "请指定一个已登记的项目名，发 /项目列表 查看。"
                 if status_cmd and not current:
                     return "请指定项目名，例如「StarHub 的 Codex 任务还在跑吗？」"
+                if not query.allow_tasks:
+                    return ("尚未启用本人 Codex 会话查询。" if status_cmd
+                            else "群聊正在处理另一条提问，请稍后再发。")
                 try:
                     store = client if self.backend_factory is not None else None
-                    async with session_scope(store, connector=connect) as sessions:
+                    # Busy lookups run outside Chat's turn deadline.
+                    async with asyncio.timeout(45), session_scope(store, connector=connect) as sessions:
                         if status_cmd:
                             result = await query.task_report(sessions, details=cmd == "/任务明细")
                         else:
                             result = await query.busy_report(client, sessions)
-                except (OSError, RuntimeError, ValueError):
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                     return "本机 Codex 暂不可连接，无法确认任务状态。"
                 if not authorized():
                     return None

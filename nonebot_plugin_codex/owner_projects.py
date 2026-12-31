@@ -446,7 +446,7 @@ class OwnerQuery:
                     if not self.authorized():
                         raise RuntimeError("revoked")
                     for row in rows:
-                        if row.id in seen:
+                        if row.id in seen or not row.cwd:
                             continue
                         cwd = Path(row.cwd)
                         if not cwd.is_absolute():

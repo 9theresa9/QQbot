@@ -59,7 +59,7 @@ class Client(CodexBackend):
             return await self.native.resume()
         if not self.state.is_file():
             return None
-        async with self._process() as proc:
+        async with self._process() as proc, asyncio.timeout(40):
             return await self._turn(proc, None)
 
     async def status(self):
