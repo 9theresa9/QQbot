@@ -1,17 +1,19 @@
 import asyncio
 import time
 from collections import deque
+from inspect import isawaitable
 
 from nonebot import logger
 
-from .native import rate_limits
+from .backend import Backend, PrimarySession, RateLimits, send_text
+from .shared import SENSITIVE
 
 PROGRESS_AT = (3, 60, 180)
 TASK_TIMEOUT = 55 * 60
 
 
 class Chat:
-    def __init__(self, client, app, owner, owner_name="17", *, project=None):
+    def __init__(self, client: Backend, app, owner, owner_name="17", *, project=None):
         self.owner_name = owner_name
         self.client = client
         self.app = app
@@ -22,6 +24,7 @@ class Chat:
         self.page_authorized = None
         self.ids = deque(maxlen=1024)
         self.started = 0
+        self.progress = None
         self.project = project
         self.workbench = None
 
@@ -37,6 +40,23 @@ class Chat:
         page = self.pages.popleft()
         return page + ("\n\n发送 /继续 查看下一页。" if self.pages else "")
 
+    def record_progress(self, text):
+        if isinstance(text, str) and 0 < len(text) <= 500 and not SENSITIVE.search(text):
+            self.progress = text
+
+    async def _stop(self, job):
+        if not job.done() and not job.cancelling():
+            try:
+                if isinstance(self.client, Backend):
+                    async with asyncio.timeout(3):
+                        await self.client.interrupt()
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                logger.warning("后端中断失败，取消本轮任务")
+            finally:
+                if not job.done() and not job.cancelling():
+                    job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+
     async def report(self, job, notify):
         last = None
         for index, deadline in enumerate(PROGRESS_AT):
@@ -46,7 +66,7 @@ class Chat:
                 break
             message = f"收到，{self.owner_name}，我在处理了。"
             if index:
-                update = getattr(self.client.native, "progress", None)
+                update = self.progress
                 if isinstance(update, str) and update and update != last:
                     last = message = update
                 else:
@@ -69,31 +89,44 @@ class Chat:
         if text == "/测试MD":
             return "## 鹊桥\n\n**原生 Markdown**\n\n- 单聊测试\n- 行内代码 `QueQiao`"
         if text == "/额度":
-            return await rate_limits()
+            if isinstance(self.client, RateLimits):
+                return await self.client.rate_limits()
+            if not isinstance(self.client, Backend):
+                # Older ask-only clients used the default provider's account.
+                from .client import Client
+                return await Client.rate_limits()
+            return "当前后端不支持额度查询。"
         if text == "/状态":
             if self.job:
                 label = f"{self.active_project} · " if self.active_project else ""
                 return f"{label}正在处理，已用 {int(time.monotonic() - self.started)} 秒。"
-            if self.client.native:
-                return (
-                    await self.client.native.status() + f" 剩余 {len(self.pages)} 页。"
-                )
-            return f"空闲，剩余 {len(self.pages)} 页。"
+            try:
+                state = await self.client.status() if isinstance(self.client, Backend) else "空闲"
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                state = "暂时无法查询状态"
+            separator = " " if state.endswith("。") else "，"
+            return f"{state}{separator}剩余 {len(self.pages)} 页。"
         if text == "/停止":
             if not self.job or self.job.done():
                 return "当前没有任务。"
-            self.job.cancel()
+            await self._stop(self.job)
             return "已请求停止。"
         if self.job:
             return "上一条还在处理，可以发送 /状态 或 /停止。"
         if text == "/继续":
             return self.page()
-        if text == "/回到主会话" and self.client.native:
-            self.client.native.home()
+        if text == "/回到主会话":
+            if not isinstance(self.client, PrimarySession) or not await self.client.return_to_primary():
+                return "当前后端未配置主会话。"
             self.pages.clear()
             return f"已切回 {self.owner_name} 的主会话。"
         if text == "/新对话":
-            self.client.reset()
+            try:
+                reset = self.client.reset()
+                if isawaitable(reset):
+                    await reset
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                return "未能重置会话，请先检查当前状态。"
             self.pages.clear()
             return "下一条消息将开始新对话。"
         if len(text) > 8000:
@@ -108,34 +141,42 @@ class Chat:
         if source:
             text = f"【{source}】\n{text}"
         work = self.workbench and self.workbench.accepts(text)
-        if project_job is not None:
-            action = self.client.ask(text, project_job=project_job)
-        elif owner_query is not None:
-            action = self.client.ask(text, owner_query=owner_query)
+        self.progress = None
+        if work and not (project_job or owner_query):
+            action = self.workbench.handle(text, self.client, on_progress=self.record_progress)
         else:
-            action = self.workbench.handle(text, self.client) if work else self.client.ask(text)
+            action = send_text(
+                self.client, text, on_progress=self.record_progress,
+                project_job=project_job, owner_query=owner_query,
+            )
         self.active_project = getattr(project_job, "name", None)
         if owner_query and len(owner_query.mentioned) == 1:
             self.active_project = owner_query.current
-        self.job = asyncio.create_task(asyncio.wait_for(action, TASK_TIMEOUT))
+        self.job = job = asyncio.create_task(action)
         try:
-            if notify:
-                await self.report(self.job, notify)
-            answer = await self.job
+            async with asyncio.timeout(TASK_TIMEOUT):
+                if notify:
+                    await self.report(job, notify)
+                answer = await asyncio.shield(job)
+                if not isinstance(answer, str):
+                    raise TypeError("expected a text reply")
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
-                self.job.cancel()
-                await asyncio.gather(self.job, return_exceptions=True)
+                await self._stop(job)
                 raise
             return None
         except TimeoutError:
+            await self._stop(job)
             return "等待超时，请先检查原会话状态再重试。"
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            logger.warning("Codex 请求失败 {}", type(exc).__name__)
+            logger.warning("后端请求失败 {}", type(exc).__name__)
             return "未能获取回复。已保留会话，请先查看原会话状态，避免重复提交。"
         finally:
             self.job = None
             self.active_project = None
+        # Check the entire group reply before any part enters the page queue.
+        if source and SENSITIVE.search(answer):
+            return "回复可能包含敏感信息，已拦截。"
         while len(answer) > 900:
             end = answer.rfind("\n", 300, 901)
             if end < 0:

@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -16,10 +17,11 @@ from nonebot.adapters.qq.exception import (
     UnauthorizedException,
 )
 
+from .backend import Backend, Subscription
 from .chat import Chat
 from .client import Client
 from .groups import Groups
-from .owner_controls import list_sessions
+from .owner_controls import list_sessions as session_index
 from .pair import Pair
 from .project import Project
 from .workbench import Workbench
@@ -44,11 +46,12 @@ if owner == "PAIR":
     pair = Pair(data, app)
     owner = pair.owner()
     key = "personal-thread"
-client = Client(
+client: Backend = Client(
     Path(cfg.codex_cwd).resolve(strict=True),
     Path("data").resolve() / key,
     owner_name=owner_name,
 )
+list_sessions = partial(session_index, sessions=client)
 chat = Chat(client, app, owner, owner_name)
 if pair and (pair.directory / "project.json").is_file():
     chat.project = Project(pair.directory / "project.json")
@@ -56,7 +59,7 @@ if pair and owner:
     owner_key = sha256(f"{app}:{owner}".encode()).hexdigest()
     projects = pair.directory / f"workbench-{owner_key}.json"
     if projects.is_file():
-        chat.workbench = Workbench(projects)
+        chat.workbench = Workbench(projects, backend=client)
 groups_enabled = pair is not None and getattr(cfg, "codex_groups", False) is True
 groups = Groups(pair.directory, app, owner, chat.workbench) if groups_enabled and owner else None
 group_task = None
@@ -73,7 +76,7 @@ def linked_group():
 async def keep_group_loaded(interval=5):
     while True:
         client = linked_group()
-        if client and not client.busy and client.state.is_file():
+        if isinstance(client, Subscription):
             try:
                 await client.hold(lambda: linked_group() is client, interval)
             except FileNotFoundError:
@@ -166,11 +169,12 @@ async def receive(bot: Bot, event: C2CMessageCreateEvent):
         if result:
             await reply(bot, event, result, False)
         return
-    if client.shared and text.startswith("/记住 "):
-        await reply(bot, event, client.shared.remember(text[4:].strip()), False)
+    shared = getattr(client, "shared", None)
+    if shared and text.startswith("/记住 "):
+        await reply(bot, event, shared.remember(text[4:].strip()), False)
         return
-    if client.shared and text == "/记忆":
-        notes = client.shared.memory.read_text()[-850:]
+    if shared and text == "/记忆":
+        notes = shared.memory.read_text()[-850:]
         await reply(bot, event, notes or "暂无笔记，发送 /记住 内容 添加。", False)
         return
     if (

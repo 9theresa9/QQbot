@@ -3,56 +3,50 @@
 import asyncio
 import re
 
-from .native import connect, session_code, session_pages
+from .backend import Sessions, Turn, session_code, session_pages
+from .native import connect, session_scope
 from .owner_projects import sensitive
 
 
-async def list_sessions(page):
+async def list_sessions(page, *, sessions: Sessions | None = None):
     """Only the paired private chat receives this index."""
-    async with connect(group=True) as rpc:
-        async for rows in session_pages(rpc):
+    async with session_scope(sessions, connector=connect) as store:
+        async for rows in session_pages(store):
             page -= 1
             if page:
                 continue
             lines = ["本人 Codex 会话，最近更新在前"]
             for row in rows:
-                name = row.get("name") or row.get("preview") or "未命名"
+                name = row.title or row.preview or "未命名"
                 label = "已隐藏" if sensitive(name) else " ".join(name.split())[:35]
-                lines.append(f"{session_code(row['id'])} {label}")
+                lines.append(f"{session_code(row.id)} {label}")
             lines.append("私聊 /会话列表 页码 翻页。在群里发 /查看会话 编号 可公开该会话最近一轮问答。")
             return "\n".join(lines)
     return "没有这一页会话。"
 
 
-def visible_turn(turn):
-    question, answer = "", ""
-    for item in turn.get("items", []):
-        if item["type"] == "userMessage":
-            question = "\n".join(part["text"] for part in item.get("content", [])
-                                 if part.get("type") == "text")
-            if "的 QQ 私聊】\n" in question:
-                question = question.split("的 QQ 私聊】\n", 1)[-1]
-            question = question.split("【本轮独立项目执行器", 1)[0]
-        elif item["type"] == "agentMessage" and item.get("phase") in (None, "final_answer"):
-            answer = item.get("text", "")
+def visible_turn(turn: Turn):
+    question, answer = turn.question, turn.answer
+    if "的 QQ 私聊】\n" in question:
+        question = question.split("的 QQ 私聊】\n", 1)[-1]
+    question = question.split("【本轮独立项目执行器", 1)[0]
     if sensitive(question) or sensitive(answer):
         return "该轮可能含敏感内容，已停止群内展示。"
     return f"提问：{question or '无文字'}\n回复：{answer or '暂无最终文字回复'}"
 
 
-async def view_session(code, turn_no, page):
-    async with connect(group=True) as rpc:
-        async for rows in session_pages(rpc):
-            tid = next((r["id"] for r in rows if session_code(r["id"]) == code), None)
+async def view_session(code, turn_no, page, *, sessions: Sessions | None = None):
+    async with session_scope(sessions, connector=connect) as store:
+        async for rows in session_pages(store):
+            tid = next((r.id for r in rows if session_code(r.id) == code), None)
             if tid:
                 break
         else:
             return "找不到该会话，请私聊发送 /会话列表 核对编号。"
-        result = await rpc.call("thread/turns/list", threadId=tid, limit=turn_no,
-                                sortDirection="desc", deferImages=True)
-        if len(result["data"]) < turn_no:
+        turn = await store.read_session(tid, turn=turn_no, include_text=True)
+        if turn is None:
             return "没有这一轮问答。"
-        text = visible_turn(result["data"][turn_no - 1])
+        text = visible_turn(turn)
         part = text[(page - 1) * 740:page * 740]
         if not part:
             return "没有这一页。"
@@ -84,14 +78,15 @@ async def systemctl(unit, restart):
     return output.decode().strip()
 
 
-async def control(text, config, authorized):
+async def control(text, config, authorized, *, sessions: Sessions | None = None):
     """Return None when this isn't a configured owner control."""
     if config.get("share_sessions") is True:
         match = re.fullmatch(r"(?:/查看会话|(?:请|帮我)?查看会话)\s*([a-fA-F0-9]{12})(?:\s+([1-9]\d?))?(?:\s+([1-9]\d?))?", text)
         if match:
             code, turn, page = match.groups()
             async with asyncio.timeout(18):
-                answer = await view_session(code.lower(), int(turn or 1), int(page or 1))
+                options = {} if sessions is None else {"sessions": sessions}
+                answer = await view_session(code.lower(), int(turn or 1), int(page or 1), **options)
             return answer if authorized() else None
         if text.startswith("/查看会话"):
             return "先私聊 /会话列表，再在群里发 /查看会话 编号 [倒数第几轮] [页码]。群内所有人可见。"

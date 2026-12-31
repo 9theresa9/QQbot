@@ -4,14 +4,17 @@ import asyncio
 import json
 import os
 import signal
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .history import History
-from .native import Native
-from .shared import Shared, qq_message
+from .native import CodexBackend, Native, propose
+from .shared import SENSITIVE, Shared, qq_message
 
 
-class Client:
+class Client(CodexBackend):
+    propose = staticmethod(propose)
+
     def __init__(
         self,
         cwd: Path,
@@ -20,6 +23,7 @@ class Client:
         *,
         owner_name="17",
     ):
+        super().__init__()
         self.cwd, self.state, self.command = cwd, state, command
         self.owner_name = owner_name
         self.native = (
@@ -50,9 +54,40 @@ class Client:
         else:
             self.state.unlink(missing_ok=True)
 
+    async def resume(self):
+        if self.native:
+            return await self.native.resume()
+        if not self.state.is_file():
+            return None
+        async with self._process() as proc:
+            return await self._turn(proc, None)
+
+    async def status(self):
+        if self._active:
+            return "正在处理"
+        if self.native:
+            return await self.native.status()
+        return "空闲"
+
+    async def return_to_primary(self):
+        if not self.native:
+            return False
+        return await self.native.return_to_primary()
+
     async def ask(self, text: str) -> str:
         if self.native:
-            return await self.native.ask(text, shared=self.shared)
+            return await self.native.ask(text, shared=self.shared, on_progress=self._on_progress)
+        async with self._process() as proc:
+            if not self.shared:
+                return await self._turn(proc, qq_message(text, self.owner_name))
+            history = self.history.context() if self.history else ""
+            answer = await self._turn(proc, history + self.shared.prompt(text))
+            if self.history:
+                self.history.record(text, answer)
+            return answer
+
+    @asynccontextmanager
+    async def _process(self):
         env = {
             k: os.environ[k]
             for k in ("PATH", "HOME", "LANG", "CODEX_HOME", "USER", "TMPDIR")
@@ -69,13 +104,7 @@ class Client:
             limit=16 * 1024 * 1024,
         )
         try:
-            if not self.shared:
-                return await self._turn(proc, qq_message(text, self.owner_name))
-            history = self.history.context() if self.history else ""
-            answer = await self._turn(proc, history + self.shared.prompt(text))
-            if self.history:
-                self.history.record(text, answer)
-            return answer
+            yield proc
         finally:
             if proc.returncode is None:
                 try:
@@ -128,16 +157,23 @@ class Client:
             "sandbox": "read-only",
         }
         if self.state.exists():
+            expected = self.state.read_text().strip()
             result = await call(
                 2,
                 "thread/resume",
                 dict(
-                    options, threadId=self.state.read_text().strip(), excludeTurns=True
+                    options, threadId=expected, excludeTurns=True
                 ),
             )
+            if result["thread"]["id"] != expected:
+                raise RuntimeError("wrong resumed session")
+        elif text is None:
+            return None
         else:
             result = await call(2, "thread/start", options)
         tid = result["thread"]["id"]
+        if text is None:
+            return tid
         pending.clear()
         turn = (
             await call(
@@ -158,8 +194,12 @@ class Client:
                 continue
             if msg.get("method") == "item/completed" and p.get("turnId") == turn:
                 item = p["item"]
-                if item["type"] == "agentMessage" and item.get("phase") != "commentary":
-                    answer = item["text"].strip()
+                if item["type"] == "agentMessage":
+                    message = item["text"].strip()
+                    if item.get("phase") != "commentary":
+                        answer = message
+                    elif self._on_progress and message and len(message) <= 500 and not SENSITIVE.search(message):
+                        self._on_progress(message)
             if msg.get("method") == "turn/completed" and p["turn"]["id"] == turn:
                 if p["turn"]["status"] != "completed" or not answer:
                     raise RuntimeError("turn failed")

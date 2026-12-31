@@ -7,13 +7,15 @@ import secrets
 import time
 import subprocess
 from collections import deque
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 
+from .backend import Backend, IsolatedWork
 from .chat import Chat
 from .collab import Board, HELP
 from .group_thread import GroupClient, service_status
-from .native import connect
+from .native import connect, session_scope
 from .owner_controls import control
 from .owner_projects import OwnerQuery, ProjectJob, edit_request
 from .shared import SENSITIVE, write
@@ -24,7 +26,9 @@ def fingerprint(*parts):
 
 
 class Groups:
-    def __init__(self, root, app, owner, workbench=None):
+    def __init__(self, root, app, owner, workbench=None, *,
+                 backend_factory: Callable[[Path], Backend] | None = None):
+        self.backend_factory = backend_factory
         self.app = app
         self.path = root / ("group-" + fingerprint(app, owner) + ".json")
         self.allowed = json.loads(self.path.read_text()) if self.path.exists() else {}
@@ -32,7 +36,7 @@ class Groups:
         self.aliases = json.loads(self.alias_path.read_text()) if self.alias_path.exists() else {}
         self.pending = {}
         self.chats = {}
-        self.client = None
+        self.client: Backend | None = None
         self.workbench = workbench
         self.board = None
         self.self_path = root / ("self-" + fingerprint(app, owner))
@@ -43,18 +47,27 @@ class Groups:
             self.open_board()
 
     def open_board(self):
-        self.board = Board(self.group_client().root, self.label, self.workbench)
+        self.board = Board(self.group_root(), self.label, self.workbench)
         if self.workbench:
             self.workbench.board = self.board
 
-    def group_client(self):
+    def group_root(self):
         if not self.allowed:
             raise ValueError("尚未授权任何群成员")
-        if not self.client:
-            group = next(iter(self.allowed.values()))[0]
-            key = fingerprint(self.path.stem, group)
-            self.client = GroupClient(self.path.parent / "group-threads" / key)
+        group = next(iter(self.allowed.values()))[0]
+        return (self.path.parent / "group-threads" / fingerprint(self.path.stem, group)).resolve()
+
+    def group_client(self) -> Backend:
+        if not self.allowed:
+            raise ValueError("尚未授权任何群成员")
+        if self.client is None:
+            factory = GroupClient if self.backend_factory is None else self.backend_factory
+            self.client = factory(self.group_root())
         return self.client
+
+    def busy(self):
+        return (any(chat.job is not None for chat in self.chats.values())
+                or getattr(self.client, "busy", False))
 
     def label(self, sender):
         alias = self.aliases.get(sender)
@@ -296,18 +309,19 @@ class Groups:
         if projects and text in {"/项目列表", "有哪些项目", "查看项目列表", "列出所有项目"}:
             return "本人可操作：" + "、".join(projects) + "。StarHub 对应 gateway-demo。"
         if config and ("服务" in text or "查看会话" in text):
-            if "重启服务" in text and self.group_client().busy:
+            if "重启服务" in text and self.busy():
                 return "有群聊任务在运行，请稍后再重启。"
             try:
                 result = await control(text, config, lambda: (
                     self.allowed.get(code) == [group, sender] and self.owner_config(sender) == config
-                ))
+                ), sessions=self.group_client() if self.backend_factory is not None else None)
             except (RuntimeError, OSError, ValueError, KeyError, TypeError):
                 return "操作未完成，请核对服务状态或会话编号。"
             if result is not None:
                 return result
         if text == "/服务状态":
-            status = await service_status(self.path.parent)
+            backend = self.group_client() if self.backend_factory is not None else None
+            status = await service_status(self.path.parent, backend)
             if projects:
                 current = self.recent_project(sender, projects)
                 status += f"\n本人已授权 {len(projects)} 个项目，当前项目 {current or '未选择'}。"
@@ -335,7 +349,7 @@ class Groups:
         if sender != self.personal:
             return "该成员可使用群协作命令，请发 /帮助。模型问答仅限机器人本人。"
         client = self.group_client()
-        if text == "/新对话" and client.busy:
+        if text == "/新对话" and self.busy():
             return "群聊会话正在处理任务，请稍后再发。"
         if code not in self.chats:
             self.chats[code] = Chat(client, self.app, sender)
@@ -348,10 +362,12 @@ class Groups:
         job = None
         query = None
         if direct:
+            if not isinstance(client, IsolatedWork):
+                return "当前后端不支持隔离项目操作。"
             job = self.project_job(sender, code, text, projects)
             if isinstance(job, str):
                 return job
-        elif projects and (status_cmd or not text.startswith("/")):
+        elif projects and (status_cmd or (isinstance(client, IsolatedWork) and not text.startswith("/"))):
             def authorized():
                 return self.allowed.get(code) == [group, sender] and self.owner_config(sender) == config
 
@@ -372,25 +388,26 @@ class Groups:
                 allow_tasks=config.get("share_sessions") is True,
                 show_task_titles=config.get("share_task_titles") is True,
             )
-            busy = client.busy or chat.job is not None
+            busy = self.busy()
             if status_cmd or (busy and query.task_question()):
                 if len(names) > 1 or (status_cmd and text != cmd and not names):
                     return "请指定一个已登记的项目名，发 /项目列表 查看。"
                 if status_cmd and not current:
                     return "请指定项目名，例如「StarHub 的 Codex 任务还在跑吗？」"
                 try:
-                    async with connect(group=True) as rpc:
+                    store = client if self.backend_factory is not None else None
+                    async with session_scope(store, connector=connect) as sessions:
                         if status_cmd:
-                            result = await query.task_report(rpc, details=cmd == "/任务明细")
+                            result = await query.task_report(sessions, details=cmd == "/任务明细")
                         else:
-                            result = await query.busy_report(client, rpc)
+                            result = await query.busy_report(client, sessions)
                 except (OSError, RuntimeError, ValueError):
                     return "本机 Codex 暂不可连接，无法确认任务状态。"
                 if not authorized():
                     return None
                 if query.checked_tasks and chat.active_project and chat.active_project == current:
                     result = "群聊项目操作仍在处理，发 /状态 查看耗时。以下只统计电脑端会话。\n" + result
-                if query.checked_tasks and not (busy or client.busy or chat.job):
+                if query.checked_tasks and not (busy or self.busy()):
                     board.data["owner_project"] = {"sender": sender, "name": current,
                                                    "tasks": True, "details": query.checked_details}
                     board.save()
