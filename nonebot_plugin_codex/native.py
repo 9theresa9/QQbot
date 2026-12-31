@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from hashlib import sha256
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -95,6 +96,21 @@ async def connect(*, group=False, experimental=False):
             yield rpc
     except WebSocketException as exc:
         raise RuntimeError("daemon connection") from exc
+
+
+def session_code(tid):
+    return sha256(tid.encode()).hexdigest()[:12]
+
+
+async def session_pages(rpc):
+    cursor = None
+    while True:
+        result = await rpc.call("thread/list", currentAccountOnly=True, archived=False,
+                                cursor=cursor, limit=10, sortDirection="desc")
+        yield result["data"]
+        cursor = result.get("nextCursor")
+        if not cursor:
+            break
 
 
 async def rate_limits():

@@ -383,6 +383,42 @@ class TestGroups(IsolatedAsyncioTestCase):
         self.groups.manage(f"/撤销 {code}")
         self.assertNotIn("小明", self.groups.manage("/群权限"))
 
+    async def test_private_session_index_and_owner_permissions(self):
+        import json
+        from nonebot.adapters.qq import C2CMessageCreateEvent
+        from nonebot_plugin_codex import plugin
+
+        await self.approve()
+        await self.approve("second")
+        self.groups.project_config.write_text(json.dumps({
+            "sender": self.groups.personal, "projects": {"demo": str(self.root)},
+            "share_sessions": True, "services": ["demo.service"],
+        }))
+        event = C2CMessageCreateEvent(
+            id="index", timestamp="2026-12-29T10:00:00+08:00",
+            author={"id": "other", "user_openid": "other"}, content="/会话列表",
+        )
+        with (patch.object(plugin, "groups", self.groups),
+              patch.object(plugin, "list_sessions", return_value="index") as sessions):
+            await handle_event(self.bot, event)
+            await handle_event(self.bot, self.event("/会话列表"))
+            sessions.assert_not_awaited()
+            self.bot.post_group_messages.assert_not_awaited()
+            event.author.user_openid = event.author.id = "OWNER_OPENID"
+            await handle_event(self.bot, event)
+            sessions.assert_awaited_once_with(1)
+            self.bot.post_c2c_messages.assert_awaited_once()
+        for text in ("/权限", "你现在有什么权限？"):
+            result = await self.groups.handle(self.event(text), text)
+            for command in ("/终端", "/写回", "/服务列表", "/查看会话"):
+                self.assertIn(command, result)
+        self.assertIsNone(await self.groups.handle(self.event("/权限", user="second"), "/权限"))
+        text = "/查看会话 123456abcdef"
+        with patch("nonebot_plugin_codex.owner_controls.view_session", return_value="selected") as view:
+            self.assertIsNone(await self.groups.handle(self.event(text, user="second"), text))
+            self.assertEqual(await self.groups.handle(self.event(text), text), "selected")
+            view.assert_awaited_once_with("123456abcdef", 1, 1)
+
     async def test_authorize_only_from_owner(self):
         from nonebot.adapters.qq import C2CMessageCreateEvent
         from nonebot_plugin_codex import plugin

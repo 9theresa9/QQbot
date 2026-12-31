@@ -17,7 +17,9 @@ class Chat:
         self.app = app
         self.owner = owner
         self.job = None
+        self.active_project = None
         self.pages = deque()
+        self.page_authorized = None
         self.ids = deque(maxlen=1024)
         self.started = 0
         self.project = project
@@ -27,6 +29,9 @@ class Chat:
         return bool(self.app and self.owner and self.app == app and self.owner == owner)
 
     def page(self):
+        if self.pages and self.page_authorized and not self.page_authorized():
+            self.pages.clear()
+            return "权限已变更，已清除剩余内容。"
         if not self.pages:
             return "没有更多内容。"
         page = self.pages.popleft()
@@ -54,7 +59,7 @@ class Chat:
                 logger.warning("QQ 进度发送失败 {}", type(exc).__name__)
                 break
 
-    async def handle(self, mid, text, notify=None, *, source=None, project_job=None):
+    async def handle(self, mid, text, notify=None, *, source=None, project_job=None, owner_query=None):
         if not mid or mid in self.ids:
             return None
         self.ids.append(mid)
@@ -67,7 +72,8 @@ class Chat:
             return await rate_limits()
         if text == "/状态":
             if self.job:
-                return f"正在处理，已用 {int(time.monotonic() - self.started)} 秒。"
+                label = f"{self.active_project} · " if self.active_project else ""
+                return f"{label}正在处理，已用 {int(time.monotonic() - self.started)} 秒。"
             if self.client.native:
                 return (
                     await self.client.native.status() + f" 剩余 {len(self.pages)} 页。"
@@ -96,14 +102,21 @@ class Chat:
             text, message = self.project.question(text)
             if message:
                 return message
+        self.pages.clear()
+        self.page_authorized = getattr(project_job or owner_query, "authorized", None)
         self.started = time.monotonic()
         if source:
             text = f"【{source}】\n{text}"
         work = self.workbench and self.workbench.accepts(text)
         if project_job is not None:
             action = self.client.ask(text, project_job=project_job)
+        elif owner_query is not None:
+            action = self.client.ask(text, owner_query=owner_query)
         else:
             action = self.workbench.handle(text, self.client) if work else self.client.ask(text)
+        self.active_project = getattr(project_job, "name", None)
+        if owner_query and len(owner_query.mentioned) == 1:
+            self.active_project = owner_query.current
         self.job = asyncio.create_task(asyncio.wait_for(action, TASK_TIMEOUT))
         try:
             if notify:
@@ -122,7 +135,7 @@ class Chat:
             return "未能获取回复。已保留会话，请先查看原会话状态，避免重复提交。"
         finally:
             self.job = None
-        self.pages.clear()
+            self.active_project = None
         while len(answer) > 900:
             end = answer.rfind("\n", 300, 901)
             if end < 0:

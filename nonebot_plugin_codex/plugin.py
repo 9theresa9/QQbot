@@ -19,6 +19,7 @@ from nonebot.adapters.qq.exception import (
 from .chat import Chat
 from .client import Client
 from .groups import Groups
+from .owner_controls import list_sessions
 from .pair import Pair
 from .project import Project
 from .workbench import Workbench
@@ -145,6 +146,20 @@ async def receive(bot: Bot, event: C2CMessageCreateEvent):
             )
         return
     if not chat.allowed(bot.bot_info.id, event.get_user_id()):
+        return
+    if groups and text.split(maxsplit=1)[:1] == ["/会话列表"]:
+        page = text.partition(" ")[-1].strip() or "1"
+        if groups.owner_config(groups.personal).get("share_sessions") is not True:
+            answer = "尚未启用指定会话分享。"
+        elif not page.isascii() or not page.isdigit() or not 1 <= len(page) <= 2 or int(page) < 1:
+            answer = "请发送 /会话列表 或 /会话列表 页码。"
+        else:
+            try:
+                async with asyncio.timeout(18):
+                    answer = await list_sessions(int(page))
+            except (RuntimeError, OSError, KeyError, TypeError, ValueError):
+                answer = "当前无法获取本机 Codex 会话。"
+        await reply(bot, event, answer, False)
         return
     if groups and text.startswith(("/群权限", "/授权", "/撤销", "/群备注", "/群本人")):
         result = groups.manage(text)

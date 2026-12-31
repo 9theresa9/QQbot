@@ -8,6 +8,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
+GATEWAY_CHECKS = {
+    "分层检查": "tests/architecture/check_layers.py",
+    "代码规范": "tests/architecture/check_conventions.py",
+    "生成器单元测试": "tests/unit/test_generator.py",
+}
+
 
 def keil_paths(root):
     project = root / "Project/MDK-ARM/tbox.uvprojx"
@@ -73,11 +79,7 @@ async def run_checks(name, root):
             "tests/architecture/*.py", "tests/unit/test_generator.py",
             "tests/fixtures/*", "tools/*.py",
         )
-        checks = {
-            "分层检查": ["tests/architecture/check_layers.py"],
-            "代码规范": ["tests/architecture/check_conventions.py"],
-            "生成器单元测试": ["tests/unit/test_generator.py"],
-        }
+        checks = {label: [script] for label, script in GATEWAY_CHECKS.items()}
     else:
         return "未配置该项目的测试。"
     with TemporaryDirectory() as tmp:
