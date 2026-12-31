@@ -1,0 +1,13 @@
+[project]
+name = "nonebot-plugin-codex-private"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["websockets>=15,<18", "nonebot2[fastapi,httpx,websockets]>=2.5,<3", "nonebot-adapter-qq>=1.7.4,<2"]
+classifiers = ["Private :: Do Not Upload"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["nonebot_plugin_codex"]

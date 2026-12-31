@@ -1,0 +1,17 @@
+[Unit]
+Description=Ensure the local Codex app server is running for QQ
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+Environment=PATH=/root/.nvm/versions/node/v26.15.1/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+WorkingDirectory=/root/workspace
+ExecStart=/root/.codex/packages/app-server-daemon/current/bin/codex app-server daemon start
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=45
+UMask=0077

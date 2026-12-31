@@ -1,0 +1,31 @@
+[Unit]
+Description=Private QQ gateway for the local Codex thread
+Wants=network-online.target qq-codex-backend.service
+After=network-online.target qq-codex-backend.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/root/workspace/nonebot-plugin-codex
+Environment=HOME=/root
+Environment=QQ_SOURCE_ENV=/root/.config/qq-codex.env
+ExecStart=/root/workspace/nonebot-plugin-codex/.venv/bin/python -B -u trial.py
+Restart=always
+RestartSec=15
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/root/workspace/nonebot-plugin-codex/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target
