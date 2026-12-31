@@ -1,27 +1,58 @@
 # 独立账号部署
 
-在当前项目目录运行。依赖和代码可在账号登录之前准备；实际使用者应使用自己的 Codex 登录和 QQ 官方机器人配置。
+使用独立的 Linux 普通用户，在仓库根目录操作。准备 Python 3.12 或更高版本、uv、Codex CLI 和一个 QQ 官方机器人应用。用服务账号完成 Codex 登录。同一 AppID 只启动一个网关。
 
-1. 用 .tools/uv 或系统 uv 安装锁定依赖：uv sync --locked --no-install-project。
-2. 创建私有配置文件，例如 ~/.config/qq-codex-friend/qq.env，从 .env.example 复制后设置权限 600。
-3. 由本人配置 QQ_BOTS、CODEX_APP_ID、CODEX_OWNER_NAME 与 CODEX_CWD。个人 WebSocket 模式使用一次性绑定，不复制其他人的绑定信息或记忆。
-4. 确认自己的 codex 在 PATH 中且已登录。在项目目录运行 .venv/bin/python pair_ticket.py 生成一次性绑定命令。
-5. 在项目目录运行 QQ_SOURCE_ENV="$HOME/.config/qq-codex-friend/qq.env" .venv/bin/python -B -u trial.py，然后私聊机器人完成绑定。
+## 首次配置与绑定
 
-默认使用独立 Codex 线程。若需要自己的原有 CLI 会话，按 README 的原生主会话方式配置本机守护进程与本人线程 UUID。不要复制别人的 data/、会话 UUID 或凭据。
+```bash
+uv sync --locked --no-install-project
+export QQ_SOURCE_ENV="$HOME/.config/qq-codex.env"
+mkdir -p "$HOME/.config"
+test -e "$QQ_SOURCE_ENV" || install -m 600 .env.example "$QQ_SOURCE_ENV"
+chmod 600 "$QQ_SOURCE_ENV"
+```
+
+编辑该私有文件。`QQ_BOTS` 填一个应用的 ID 和密钥，`CODEX_APP_ID` 保持一致。`CODEX_OWNER_NAME` 填显示名，`CODEX_CWD` 填已存在的绝对工作目录。配置文件按字面读取，路径中请勿写 `$HOME`。WebSocket 入口自动使用一次性绑定。请确认 QQ 平台已开通所需消息事件。
+
+首次绑定时运行 `.venv/bin/python -B pair_ticket.py`，按提示输入 AppID。只在本机查看生成的命令。随后选择下方用户服务，或在当前终端运行 `.venv/bin/python -B -u trial.py`。在 30 分钟内将完整绑定命令私聊发给目标机器人。已有绑定的实例无需重新生成。请勿复制他人的凭据或 `data/`。
+
+## 用户级 systemd 服务
+
+模板假定仓库位于 `$HOME/QQbot`。单元文件中的 `%h` 指运行账号的主目录。若路径不同，在安装后的单元中一起调整 `WorkingDirectory`、`ExecStart` 和 `ReadWritePaths`。如果配置文件位置不同，调整 `QQ_SOURCE_ENV`。两个单元的 `PATH` 都须能找到 `codex` 及其运行时，用户服务不会自动加载交互式 shell 的初始化脚本。
+
+以下命令安装当前用户的服务。先结束同一应用的前台实例。自定义路径时，请在执行 `daemon-reload` 前完成编辑。
+
+```bash
+install -d -m 700 data "$HOME/.config/systemd/user"
+install -m 644 deploy/qq-codex.service deploy/qq-codex-backend.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now qq-codex.service
+systemctl --user status qq-codex.service qq-codex-backend.service
+```
+
+网关会拉起 `qq-codex-backend.service`，由它执行 `codex app-server daemon start`。检查 QQ 连接可查看 `data/status`。修改私有配置后运行 `systemctl --user restart qq-codex.service`。修改单元后先运行 `systemctl --user daemon-reload`。需要退出登录后继续运行时，可在主机策略允许的情况下用 `loginctl enable-linger` 为当前用户启用驻留。
+
+模板使用文件系统隔离，需要主机支持用户命名空间。默认仅为网关状态目录、本机 Codex 状态目录及独立临时目录保留写入空间。需要写回已授权项目时，用 `systemctl --user edit qq-codex.service` 在 `[Service]` 中为具体项目追加 `ReadWritePaths=` 绝对路径，再重载并重启网关。不要放开整个主目录。系统写权限和 QQ 项目授权都必须满足。
+
+使用 `deploy/update_peer.py` 更新已有实例时，目标 SSH 账号须能管理自己的用户服务。只使用可信发布包，保留根目录的 `.env.example` 测试样例，不要打包私有配置。默认只校验，`--apply` 会替换源码和部分文档并重启目标网关。升级保留目标账号的群聊设置，不会同步依赖或安装服务模板。
 
 ## 两个人在同一个群里使用两个 Codex
 
 双方各自在自己的机器上部署一次，使用自己的 QQ 应用和 Codex 登录。已有相同项目的实例可更新源码并复用本人原有私有配置和绑定。不要同时启动两个相同 AppID 的网关。
 
 1. 在各自账号下运行 `codex app-server daemon start`，再用 `codex app-server daemon version` 检查。已用 0.180.0 测试。需确保重启机器后守护进程也会启动。
-2. 在各自的 `QQ_SOURCE_ENV` 配置文件增加一行 `CODEX_GROUPS=true`，重启各自的 `trial.py`。把两位机器人加入已有的目标群，确保应用能接收群 @ 消息。机器人私聊发 `/群权限` 可以检查配置是否启用。
+2. 在各自的 `QQ_SOURCE_ENV` 配置文件中设置 `CODEX_GROUPS=true`。同群有多个机器人时建议同时设置 `CODEX_GROUP_REQUIRE_AT=true`。使用模板的实例执行 `systemctl --user restart qq-codex.service`，前台实例则重新启动 `trial.py`。把两个机器人加入目标群，确保应用能接收群 @ 消息。私聊机器人发送 `/群权限` 可以检查配置是否启用。
 3. 每位想使用某个机器人的成员都在群里用 QQ 的 @ 功能选中该机器人，发送 `/申请`。机器人会在群里回复一个 10 分钟有效的申请编号。不要在群里发送私聊的绑定口令。
 4. 该机器人的主人在目标群核对实际发言人和机器人回的编号，私聊自己的机器人发送 `/授权 编号`。不要根据转发或陌生人提供的编号授权。每个机器人首次授权后只接受这个群。对另一个机器人重复申请与授权，编号不通用。
 5. 授权成员可以在群里 @ 机器人使用协作命令。每台机器的主人在私聊中发 `/群本人 自己的编号`，仅关联本人群身份。个人订阅模型问答、`/状态`、`/停止`、`/新对话` 和 `/继续` 仅对该身份开放。朋友要用自己的 Codex，请在自己部署的机器人上关联自己的群身份。群内回复对全群可见。
 6. 主人私聊 `/群权限` 查看编号，用 `/撤销 编号` 收回权限。撤销最后一人后可以改绑别的群。设为 `CODEX_GROUPS=false` 并重启可关闭群聊，原授权清单仍保存在本机。
 
-插件同时处理 `GROUP_AT_MESSAGE_CREATE` 和 `GROUP_MESSAGE_CREATE`。QQ 开启全量群消息后，已关联本人的普通文字会直接进入独立的「QQ 群聊」会话并消耗模型额度，包括没有 @ 机器人的日常发言。只 @ 其他人或全体成员的消息、机器人发言、其他成员的普通闲聊均跳过。同一群成员的相同消息 ID 在最近 1024 条已处理消息中只处理一次，重启后该缓存清空。如只希望 @ 时调用，请在 QQ 侧关闭全量群消息。
+插件同时处理 `GROUP_AT_MESSAGE_CREATE` 和 `GROUP_MESSAGE_CREATE`。在 `QQ_SOURCE_ENV` 指向的文件中配置以下开关，修改后重启网关。
+
+- `CODEX_GROUP_REQUIRE_AT=false` 为默认值。QQ 开启全量消息后，本人未 @ 机器人的普通文字也会进入群会话并消耗额度，协作命令和 `/申请` 也可直接发送。
+- `CODEX_GROUP_REQUIRE_AT=true` 时，所有提问、命令和 `/申请` 都需要用 QQ 的 @ 功能选中本机器人。只 @ 其他人或 @ 全体无效。多个机器人共用一个群时建议启用。
+
+群聊开关不改变私聊和成员权限。同一群成员的相同消息 ID 在最近 1024 条已处理消息中只处理一次，重启后缓存清空。
 
 每条提问附带稳定的成员代号与群角色。主人可私聊发送 `/群权限` 查编号，再发 `/群备注 编号 昵称` 设定称呼，昵称使用「清除」可以取消。群主可管理群任务和笔记，不能仅凭群主身份操作私聊项目。排查消息收发可查看 `data/group-delivery.log`，仅保留最近 40 条处理状态，包括事件类型、时间和可能的错误码，不含消息正文。记录 `accepted` 表示 QQ 接口调用成功，无法确认群成员是否看到。
 
@@ -31,13 +62,13 @@
 
 群内 `/新对话` 会切换全群会话，旧记录保留。撤销授权只阻止后续使用。旧版临时问答不会迁移。授权、备注与群会话指针分别位于 data 下的 group-*.json、aliases-*.json 和 group-threads/，聊天历史由本机 Codex 保存。
 
-群聊会话使用空工作目录和专用只读权限配置。提交前会检查权限、运行环境和连接器状态。群聊不能查询私聊笔记。群内发 `/服务状态` 仅检查本机器人网关和本机 Codex 连接，不列出其他进程。
+群聊会话使用空工作目录和专用只读权限配置。提交前会检查权限、运行环境和连接器状态。群聊不能查询私聊笔记。群内发 `/服务状态` 检查网关和本机 Codex 连接。已配置项目的本人还会看到授权项目数和当前选择，结果对全群可见。
 
 ### 本人用自然语言操作项目
 
 此能力默认关闭。在 Linux 上安装 bubblewrap 和 util-linux，确认服务账号可创建用户命名空间。在对应的 `data/group-摘要.json` 旁放置权限为 600 的 `data/projects-group-摘要.json`，示例为 `{"sender":"对应 self-摘要 文件里的本人标识","projects":{"gateway-demo":"/绝对项目目录"}}`。只登记可供本人在群内操作的源码目录，不登记用户主目录或运行中的网关目录。请为网关源码单独准备一个开发副本。移走这个配置文件即可停用。本人身份被撤销后也无法启动任务。
 
-已关联的本人可发 `/项目列表`，然后说「检查 StarHub 并运行架构检查」或「把 linux-demo 的 README.md 加上一段运行说明并保存」。每次指定一个项目，StarHub 对应 gateway-demo。开启全量消息时不需要 @。明确要求改动时可能直接写回，群里所有人都能看到结果。群成员笔记不参与项目指令生成。
+已关联的本人可发 `/项目列表`，然后说「检查 StarHub 并运行架构检查」或「把 linux-demo 的 README.md 加上一段运行说明并保存」。每次指定一个项目，StarHub 对应 gateway-demo。是否需要 @ 取决于上述开关和 QQ 的消息订阅。明确要求改动时可能直接写回，群里所有人都能看到结果。群成员笔记不参与项目指令生成。
 
 本人发 `/服务状态` 可查看已选项目。网关重启后仍记得这个选择。发送「现在可以了吗」可实际读取项目副本并验证隔离终端。刚查过 Codex 任务时，「重新试试」「你再看一下」会刷新任务查询。刚检查过项目时，「重新试试」会重新检查项目，不会重放之前的修改。想明确运行测试可发 `/测试 StarHub` 或「再跑一下 StarHub 的测试」。StarHub 的固定测试包括分层检查、代码规范检查和生成器单元测试。发送 `/新对话` 或撤销本人授权会清除项目选择。
 
@@ -75,7 +106,7 @@
 
 ## 群协作
 
-开启全量群消息后，成员可以直接发 `/申请`，获批后可直接发协作命令。群里有多个机器人时建议用 QQ 的 @ 功能选中目标机器人，避免多个机器人同时响应。协作记录按应用、绑定主人和群保存在 data/group-threads 下的 board.json。两台服务器各自保存记录。成员授权前请告知群内回复和笔记的可见范围。
+下表省略 @ 前缀。仅订阅群 @ 事件或启用 `CODEX_GROUP_REQUIRE_AT=true` 时，请先 @ 目标机器人。协作记录按应用、绑定主人和群保存在 data/group-threads 下的 board.json。两台服务器各自保存记录。成员授权前请告知群内回复和笔记的可见范围。
 
 | 群内命令 | 用途 |
 |---|---|
@@ -90,7 +121,7 @@
 
 本人在私聊里发 `/修改申请`，再发 `/查看申请 001` 核对原文。可发 `/拒绝申请 001`，或发 `/预览申请 001` 生成差异。确认后才用 `/应用 预览编号` 写入。撤销成员权限会使其待审核申请失效。申请号与单次应用编号不同。
 
-仅显式标记 `"group":true` 的项目允许群协作查询。例如在下面的 workbench 清单中配置 `{"bot":{"root":"/绝对项目路径","files":["README.md","bot.py"],"group":true}}`。可选字段 `service` 指定本机 systemd 系统服务名（含 .service 后缀）。清单内文件名和 Git 提交标题可能对全群可见。`/测试结果` 展示私聊固定测试的记录。最近六条群笔记会随本人普通群提问进入群会话，删除笔记不会抹去已发送的历史。
+仅显式标记 `"group":true` 的项目允许群协作查询。例如在下面的 workbench 清单中配置 `{"bot":{"root":"/绝对项目路径","files":["README.md","bot.py"],"group":true}}`。可选字段 `service` 只供查询系统级项目服务状态。查询已登记的用户级网关服务请使用本人命令 `/查看服务 qq-codex`。清单内文件名和 Git 提交标题可能对全群可见。`/测试结果` 展示私聊固定测试的记录。最近六条群笔记会随本人普通群提问进入群会话，删除笔记不会抹去已发送的历史。
 
 ## 私聊可选功能
 
@@ -112,5 +143,6 @@
 以下命令在项目根目录执行。只对自己的新实例使用。执行前先停止网关，执行后重启。
 
 - 开启私聊笔记可用 `umask 077; touch data/memory.md; printf 'notes\n' > data/sharing`。私聊发 `/记住 我喜欢简短回答`、`/记忆`。笔记的最后 3000 字会随每次私聊提问进入模型上下文，请勿保存凭据。
-- 使用已验证的个人 QQ 线程作为电脑和 QQ 的共同主会话，先确认已发过普通私聊、`data/personal-thread` 存在、工作目录与该线程一致，且没有正在进行的任务。启动本机 Codex 守护进程，再运行 `test -s data/personal-thread && test ! -e data/primary && install -m 600 data/personal-thread data/primary`。在同一台机器的 CODEX_CWD 目录运行 `codex resume --remote unix:// --sandbox read-only --ask-for-approval never "$(cat /绝对项目路径/data/primary)"`，把目录改为实际路径。私聊发 `/状态` 核对主会话。请避免同时提交任务。
+- 使用已验证的个人 QQ 线程作为电脑与 QQ 的共同主会话时，先确认已发过普通私聊、工作目录与该线程一致，且没有正在进行的任务。启动本机 Codex 守护进程，在网关仓库根目录执行 `test -s data/personal-thread && test ! -e data/primary && install -m 600 data/personal-thread data/primary`。仅在成功后重启网关，私聊发 `/状态` 核对主会话。
+- 在同一账号下进入配置的 `CODEX_CWD` 目录，执行 `codex resume --remote unix:// --sandbox read-only --ask-for-approval never "$(cat "$HOME/QQbot/data/primary")"`。仓库不在默认位置时请调整 `primary` 文件路径。Codex CLI 0.180.0 的 `unix://` 表示默认本机套接字，无需补路径。网关连接的是 `$HOME/.codex/app-server-control/app-server-control.sock`。请避免两端同时提交任务。
 - 若要用 `/项目`，在 `data/project.json` 写入本机的文件清单，例如 `{"root":"/绝对路径/项目","files":["pyproject.toml","bot.py"]}`。私聊发 `/项目 bot.py 解释入口` 会将选中的源码发给 Codex，保留在当前私聊线程中。只列入已确认可发送的文件，不放密钥、个人数据或带凭据的配置。仅支持 16000 字以内的 .py、.toml、.md 常规文件，拒绝符号链接。此清单只约束这个命令，不能替代系统对 Codex 自带工具的权限控制。

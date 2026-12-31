@@ -14,7 +14,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 
 
 def systemctl(*args):
-    return subprocess.check_output(["systemctl", *args], text=True, timeout=60).strip()
+    return subprocess.check_output(["systemctl", "--user", *args], text=True, timeout=60).strip()
 
 
 def replace_file(source, target):
@@ -84,15 +84,11 @@ if not Pair(Path(sys.argv[2]), str(bots[0]['id'])).owner():
     for rel in files:
         if (root / rel).exists():
             replace_file(root / rel, backup / "files" / rel)
-    shutil.copy2(env, backup / "original.env")
     (backup / "manifest").write_text("\n".join(map(str, files)))
     systemctl("stop", UNIT)
     try:
         for rel in files:
             replace_file(SOURCE / rel, root / rel)
-        if "CODEX_GROUPS=true" not in env.read_text().splitlines():
-            with env.open("a") as f:
-                f.write("\nCODEX_GROUPS=true\n")
         status = root / "data/status"
         previous = status.stat().st_mtime_ns if status.exists() else 0
         systemctl("start", UNIT)
@@ -112,7 +108,6 @@ if not Pair(Path(sys.argv[2]), str(bots[0]['id'])).owner():
                 replace_file(old, root / rel)
             else:
                 (root / rel).unlink(missing_ok=True)
-        replace_file(backup / "original.env", env)
         systemctl("start", UNIT)
         print("Previous release restored.", flush=True)
         raise
@@ -121,7 +116,7 @@ if not Pair(Path(sys.argv[2]), str(bots[0]['id'])).owner():
 if __name__ == "__main__":
     os.umask(0o077)
     if systemctl("is-active", UNIT) != "active":
-        raise SystemExit("Expected an active system gateway.")
+        raise SystemExit("Expected an active user gateway.")
     directory = Path(systemctl("show", UNIT, "-p", "WorkingDirectory", "--value"))
     variables = shlex.split(systemctl("show", UNIT, "-p", "Environment", "--value"))
     config = next((s.split("=", 1)[1] for s in variables if s.startswith("QQ_SOURCE_ENV=")), "")

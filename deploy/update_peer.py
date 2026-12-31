@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import shlex
 import subprocess
 import sys
@@ -17,13 +18,18 @@ def main():
     parser.add_argument("--batch", action="store_true")
     args = parser.parse_args()
     package = Path(__file__).resolve().parents[1] / "dist/qq-codex-standalone.zip"
-    digest = hashlib.sha256(package.read_bytes()).hexdigest()
-    with zipfile.ZipFile(package) as z:
+    blob = package.read_bytes()
+    digest = hashlib.sha256(blob).hexdigest()
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
         if z.testzip() is not None:
             raise SystemExit("Corrupt release")
         for name in z.namelist():
             path = Path(name).relative_to("nonebot-plugin-codex")
-            if ".." in path.parts or set(path.parts) & {"data", ".git", ".venv", ".tools"}:
+            if path == Path(".env.example"):
+                continue
+            if set(path.parts) & {"..", "data", ".git", ".venv", ".tools"}:
+                raise SystemExit("Unexpected private path in release")
+            if any(part.startswith(".env") or part.endswith(".env") for part in path.parts):
                 raise SystemExit("Unexpected private path in release")
     bootstrap = """
 import hashlib, io, pathlib, subprocess, sys, tempfile, zipfile, os
@@ -45,8 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if args.batch:
         command += ["-o", "BatchMode=yes"]
     remote = shlex.join(["python3", "-c", bootstrap, digest, "apply" if args.apply else "check"])
-    with package.open("rb") as stream:
-        return subprocess.call([*command, "--", args.host, remote], stdin=stream)
+    return subprocess.run([*command, "--", args.host, remote], input=blob).returncode
 
 
 if __name__ == "__main__":

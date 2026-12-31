@@ -2,27 +2,26 @@
 
 通过 QQ 私聊和群聊使用本机 Codex。私聊和群聊各自保留上下文。群聊可接收 @ 消息和全量消息，支持按成员授权、项目检查、测试和修改。
 
-新部署请先阅读[独立账号部署指南](deploy/README-standalone.md)。推荐用 `trial.py` 启动 WebSocket 网关，`bot.py` 提供 Webhook 入口。需要本人在群里用自然语言操作项目时，按指南单独配置项目目录，并在 Linux 安装 bubblewrap 和 util-linux。项目结果会发到群里，启用前请确认群成员可以看到这些内容。
+从[独立账号部署指南](deploy/README-standalone.md)开始。推荐在 Linux 上使用 `trial.py` 和 WebSocket。已有 HTTPS 反向代理时也可以使用 `bot.py` 的 Webhook 入口。同一应用只运行一个网关实例。
 
-仓库不包含凭据、绑定数据或聊天记录。阅读代码和运行单元测试无需连接生产机器人。部署前按实际路径调整 deploy/qq-codex.service 的 QQ_SOURCE_ENV。
+每个实例使用独立的 QQ 应用、Codex 登录和本地状态。请在仓库外保存凭据，勿复制他人的绑定、会话编号或聊天记录。群内项目操作需单独授权，操作结果对全群可见。
 
-## 独立账号部署
+## 通用后端接口
 
-每个操作人使用自己登录的 Codex 与自己的 QQ 官方机器人配置。新实例的 `data/` 应从空目录开始，不能复制其他人的绑定文件、会话 UUID、历史或共享笔记。QQ OpenID 与 AppID 绑定，换应用后需要重新绑定。
+[backend.py](nonebot_plugin_codex/backend.py) 定义了异步 `Backend` 协议。每个实例管理自己的会话，`send` 支持进度回调，`resume` 恢复已绑定会话，`status` 查询状态，`interrupt` 中断当前轮次。`reset` 兼容同步和异步实现。`list_sessions` 和 `read_session` 负责分页和读取指定轮次，默认不取正文。
 
-`CODEX_OWNER_NAME` 为该实例主人的显示名，默认保持旧实例的 17；新实例请设置真实昵称。`CODEX_CWD` 是该账号 Codex 工作目录。个人 WebSocket 入口 `trial.py` 支持从配置文件或环境变量读取两项设置。
-
-新实例可先安装依赖和运行单元测试，完成 Codex 与 QQ 应用登录后再启动。部署模板中的绝对路径必须按所在账号调整。
+默认后端通过 [client.py](nonebot_plugin_codex/client.py) 和 [native.py](nonebot_plugin_codex/native.py) 接入 Codex。接入其他实现时，将独立实例传给私聊 `Chat`，通过 `Groups(..., backend_factory=...)` 为群聊创建独立实例。额度、主会话、常驻订阅、隔离项目执行和编辑按需实现。QQ 层负责身份核验、授权与消息去重。可参考[内存后端契约测试](tests/test_backend.py)。
 
 ## 本地运行 Webhook 入口
 
-使用 Python 3.12、uv 和已登录的 Codex CLI（已测 0.180.0）。在项目根目录执行以下命令。配置文件放在项目外，首次创建后填写真实值。
+使用 Python 3.12 或更高版本、uv 和已登录的 Codex CLI。在项目根目录执行以下命令。配置文件放在项目外，首次创建后填写真实值。
 
 ```bash
 uv sync --locked --no-install-project
 export QQ_CODEX_ENV="$HOME/.config/qq-codex.env"
 mkdir -p "$HOME/.config"
 test -e "$QQ_CODEX_ENV" || install -m 600 .env.example "$QQ_CODEX_ENV"
+chmod 600 "$QQ_CODEX_ENV"
 nano "$QQ_CODEX_ENV"
 .venv/bin/python bot.py
 ```
@@ -39,16 +38,18 @@ nano "$QQ_CODEX_ENV"
 
 ## 验证
 
+在 Linux 上安装 `bubblewrap`、`util-linux` 并允许当前用户使用所需的用户命名空间。单元测试使用示例配置、模拟 QQ 和 Codex，在临时目录中实际验证隔离终端与写回边界，无需真实凭据。
+
 ```bash
-.venv/bin/python -m unittest discover -s tests
-.venv/bin/python smoke.py
+uv sync --locked
+.venv/bin/python -B -m unittest discover -s tests -v
 ```
 
-第一条使用模拟 QQ 和 Codex，并在临时目录测试真实的 bubblewrap 隔离终端。第二条会使用本机 Codex 登录，在临时目录发两条真实测试消息并验证跨进程恢复，会消耗少量额度。
+[CI](.github/workflows/ci.yml) 在推送到 `main` 或向它提交 PR 时，分别用 Python 3.12 和 3.13 从 `pyproject.toml` 构建安装包并运行单元测试。复现步骤见[贡献指南](CONTRIBUTING.md)。真实会话冒烟脚本会消耗模型额度，CI 不运行它们。
 
 ## 个人模式与更换 Bot
 
-个人模式入口为 `trial.py`，`QQ_SOURCE_ENV` 指向包含单个 `QQ_BOTS` 的私有配置文件。WebSocket 默认只处理已绑定用户的单聊。在该文件中设置 `CODEX_GROUPS=true` 开启群内逐人授权。Webhook 入口在自己的配置文件中设置相同的群聊选项，并设置 `CODEX_OWNER=PAIR`。
+个人模式入口为 `trial.py`，`QQ_SOURCE_ENV` 指向包含单个 `QQ_BOTS` 的私有配置文件。WebSocket 默认只处理已绑定用户的单聊。`CODEX_OWNER_NAME` 指定显示名，`CODEX_CWD` 指定工作目录，环境变量中的这两项优先于配置文件。在文件中设置 `CODEX_GROUPS=true` 开启群内逐人授权。Webhook 入口在自己的配置文件中设置相同的群聊选项，并设置 `CODEX_OWNER=PAIR`。
 
 - `CODEX_GROUP_REQUIRE_AT=false`（默认）保留原有规则。收到群全量消息时，本人的提问、已授权成员的命令和新成员的 `/申请` 可以不带 @。
 - `CODEX_GROUP_REQUIRE_AT=true` 时，所有群提问和命令都须明确 @本机器人，包括本人的消息及新成员的 `@机器人 /申请`。@其他成员或 @全体不会触发。私聊和原有授权规则不变。
@@ -79,4 +80,8 @@ nano "$QQ_CODEX_ENV"
 
 ## 本机长期运行
 
-当前私人实例由 systemd 的 qq-codex.service 管理，入口为 trial.py。配置源位于 /root/.config 中，密钥不进仓库。开机时 qq-codex-backend.service 尝试启动本机 Codex 守护进程。QQ 适配器负责重连，启动或掉线持续两分钟未恢复时网关进程退出，systemd 在 15 秒后重试。服务状态见 systemctl status qq-codex 和 data/status。若 Codex 登录过期，需恢复本机登录。部署文件位于 deploy/，更新后需重新安装对应 unit 并运行 systemctl daemon-reload。切勿同时运行另一份同一应用的网关。
+[用户级 systemd 部署](deploy/README-standalone.md#用户级-systemd-服务)提供网关和本机 Codex 后端两个模板。默认仓库目录为 `$HOME/QQbot`，配置文件为 `$HOME/.config/qq-codex.env`。安装后使用 `systemctl --user status qq-codex.service qq-codex-backend.service` 检查服务，用 `data/status` 核对 QQ 连接状态。失联持续两分钟时网关会退出，由 systemd 在 15 秒后重试。
+
+## 参与项目
+
+提交改动请参阅[贡献指南](CONTRIBUTING.md)。涉及凭据、权限或隔离漏洞的问题请按[安全报告流程](SECURITY.md)私下反馈。项目采用 [MIT 许可证](LICENSE)。

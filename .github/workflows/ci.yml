@@ -1,0 +1,61 @@
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - name: Prepare the offline project sandbox
+        shell: bash
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap util-linux python3
+          check_sandbox() {
+            /usr/bin/prlimit --cpu=10 -- /usr/bin/bwrap \
+              --unshare-user --unshare-all --disable-userns --die-with-parent \
+              --new-session --clearenv --ro-bind /usr /usr --symlink usr/bin /bin \
+              --symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc \
+              --tmpfs /tmp --setenv PATH /usr/bin:/bin --setenv HOME /tmp \
+              /bin/sh -c 'python3 -B --version'
+          }
+          if ! check_sandbox; then
+            # Use Ubuntu's bwrap-specific profile, keeping host-wide restrictions enabled.
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends apparmor apparmor-profiles
+            profile=/etc/apparmor.d/bwrap-userns-restrict
+            if [[ ! -f "$profile" ]]; then
+              profile=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            fi
+            sudo apparmor_parser -r "$profile"
+            check_sandbox
+          fi
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build and install from public package metadata
+        run: |
+          python -m pip install .
+          python -m pip check
+          python -I -c "from nonebot_plugin_codex.backend import Backend"
+
+      - name: Run unit tests
+        run: python -B -m unittest discover -s tests -v

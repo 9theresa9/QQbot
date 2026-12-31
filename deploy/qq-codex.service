@@ -1,31 +1,32 @@
 [Unit]
-Description=Private QQ gateway for the local Codex thread
-Wants=network-online.target qq-codex-backend.service
-After=network-online.target qq-codex-backend.service
+Description=QQbot WebSocket gateway
+Wants=qq-codex-backend.service
+After=qq-codex-backend.service
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-WorkingDirectory=/root/workspace/nonebot-plugin-codex
-Environment=HOME=/root
-Environment=QQ_SOURCE_ENV=/root/.config/qq-codex.env
-ExecStart=/root/workspace/nonebot-plugin-codex/.venv/bin/python -B -u trial.py
+WorkingDirectory=%h/QQbot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=QQ_SOURCE_ENV=%h/.config/qq-codex.env
+ExecStart=%h/QQbot/.venv/bin/python -B -u trial.py
 Restart=always
 RestartSec=15
 TimeoutStopSec=15
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/root/workspace/nonebot-plugin-codex/data
+ReadWritePaths=%h/QQbot/data -%h/.codex
+PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 PrivateDevices=yes
 CapabilityBoundingSet=
 RestrictSUIDSGID=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 StandardOutput=null
 StandardError=null
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

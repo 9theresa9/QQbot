@@ -564,12 +564,13 @@ wheels = [
 ]
 
 [[package]]
-name = "nonebot-plugin-codex-private"
+name = "nonebot-plugin-codex"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "nonebot-adapter-qq" },
     { name = "nonebot2", extra = ["fastapi", "httpx", "websockets"] },
+    { name = "python-dotenv" },
     { name = "websockets" },
 ]
 
@@ -577,6 +578,7 @@ dependencies = [
 requires-dist = [
     { name = "nonebot-adapter-qq", specifier = ">=1.7.4,<2" },
     { name = "nonebot2", extras = ["fastapi", "httpx", "websockets"], specifier = ">=2.5,<3" },
+    { name = "python-dotenv", specifier = ">=1,<2" },
     { name = "websockets", specifier = ">=15,<18" },
 ]
 
