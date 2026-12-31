@@ -26,8 +26,9 @@ def fingerprint(*parts):
 
 
 class Groups:
-    def __init__(self, root, app, owner, workbench=None, *,
+    def __init__(self, root, app, owner, workbench=None, *, require_at: bool = False,
                  backend_factory: Callable[[Path], Backend] | None = None):
+        self.require_at = require_at
         self.backend_factory = backend_factory
         self.app = app
         self.path = root / ("group-" + fingerprint(app, owner) + ".json")
@@ -181,7 +182,7 @@ class Groups:
 
     def accepts_plain(self, event, text):
         """Do not answer bystanders or feed their ordinary chat to Codex."""
-        if not text:
+        if self.require_at or not text:
             return False
         group = fingerprint(self.app, event.group_openid)
         if text == "/申请":

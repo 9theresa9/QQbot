@@ -48,6 +48,7 @@ def main():
         codex_cwd=str(Path(cwd).expanduser().resolve(strict=True)),
         codex_owner_name=owner_name,
         codex_groups=config.get("CODEX_GROUPS", "").lower() == "true",
+        codex_group_require_at=(config.get("CODEX_GROUP_REQUIRE_AT") or "").strip().lower() == "true",
         codex_markdown=True,
     )
     driver = nonebot.get_driver()

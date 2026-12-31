@@ -48,7 +48,12 @@ nano "$QQ_CODEX_ENV"
 
 ## 个人模式与更换 Bot
 
-当前个人模式入口为 trial.py，QQ_SOURCE_ENV 指向包含单个 QQ_BOTS 的私有配置。WebSocket 默认只处理已绑定用户的单聊。设置 `CODEX_GROUPS=true` 开启群内逐人授权。协作成员可查询已开放项目、认领任务、共享笔记和提交修改申请。只有已通过私聊关联的本人群身份能使用个人订阅提问，电脑端用 `group_chat.py` 打开独立的群会话。部署、授权和私聊审核方法参见[独立账号部署](deploy/README-standalone.md)。只运行一个实例。Webhook 使用同样的个人模式时需把 CODEX_OWNER 设置为 PAIR。
+个人模式入口为 `trial.py`，`QQ_SOURCE_ENV` 指向包含单个 `QQ_BOTS` 的私有配置文件。WebSocket 默认只处理已绑定用户的单聊。在该文件中设置 `CODEX_GROUPS=true` 开启群内逐人授权。Webhook 入口在自己的配置文件中设置相同的群聊选项，并设置 `CODEX_OWNER=PAIR`。
+
+- `CODEX_GROUP_REQUIRE_AT=false`（默认）保留原有规则。收到群全量消息时，本人的提问、已授权成员的命令和新成员的 `/申请` 可以不带 @。
+- `CODEX_GROUP_REQUIRE_AT=true` 时，所有群提问和命令都须明确 @本机器人，包括本人的消息及新成员的 `@机器人 /申请`。@其他成员或 @全体不会触发。私聊和原有授权规则不变。
+
+协作成员可查询已开放项目、认领任务、共享笔记和提交修改申请。只有已通过私聊关联的本人群身份能使用个人订阅提问，电脑端用 `group_chat.py` 打开独立的群会话。部署、授权和私聊审核方法参见[独立账号部署](deploy/README-standalone.md)。只运行一个实例。
 
 更换应用时先停旧实例，保留 data/ 和原 Codex 登录环境。用 .venv/bin/python pair_ticket.py 为新 AppID 创建一次性绑定口令，切换 QQ 应用配置并启动。私聊新 Bot 完成验证。每个应用独立保存 owner 和口令摘要，验证后沿用 data/personal-thread。固定 CODEX_OWNER 模式仍按应用和用户分别保存会话。
 

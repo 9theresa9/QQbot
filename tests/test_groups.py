@@ -1,12 +1,14 @@
 import asyncio
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, create_autospec, patch
 
 from nonebot.adapters.qq import Bot, GroupAtMessageCreateEvent, GroupMessageCreateEvent
 from nonebot.message import handle_event
 
+from nonebot_plugin_codex.backend import Backend
 from nonebot_plugin_codex.groups import GroupClient, Groups
 
 
@@ -102,9 +104,18 @@ class TestGroups(IsolatedAsyncioTestCase):
             self.bot.post_c2c_messages.assert_not_awaited()
             private.assert_not_awaited()
 
-    async def test_full_and_at_payloads_share_one_group_route(self):
+    async def dispatch(self, kind, mid, text, user="member", **extra):
         from nonebot.adapters.qq import Adapter
         from nonebot.adapters.qq.models import Dispatch
+
+        raw = self.event(text, user=user, at=False)
+        data = raw.model_dump(include={
+            "timestamp", "author", "group_id", "group_openid", "content",
+        })
+        event = Adapter.payload_to_event(Dispatch(t=kind, d=dict(data, id=mid, **extra)))
+        await self.bot.handle_event(event)
+
+    async def test_full_and_at_payloads_share_one_group_route(self):
         from nonebot_plugin_codex import plugin
 
         await self.approve()
@@ -112,53 +123,143 @@ class TestGroups(IsolatedAsyncioTestCase):
         self.bot.self_info = Mock(id="me", username="bot")
         send = self.bot.post_group_messages
 
-        async def dispatch(kind, mid, text, user="member", **extra):
-            raw = self.event(text, user=user, at=False)
-            data = raw.model_dump(include={
-                "timestamp", "author", "group_id", "group_openid", "content",
-            })
-            event = Adapter.payload_to_event(Dispatch(t=kind, d=dict(data, id=mid, **extra)))
-            await self.bot.handle_event(event)
-
         full, at = "GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"
         with (
             patch.object(plugin, "groups", self.groups),
             patch.object(GroupClient, "ask", return_value="收到") as ask,
             patch.object(plugin.client, "ask") as private,
         ):
-            await dispatch(full, "plain", "普通提问")
+            await self.dispatch(full, "plain", "普通提问")
             ask.assert_awaited_once()
             self.assertIn("普通提问", ask.await_args.args[0])
             self.assertEqual(send.await_args.kwargs["msg_id"], "plain")
-            await dispatch(at, "plain", "普通提问")
-            await dispatch(at, "help", "/帮助")
-            await dispatch(full, "help", "/帮助")
+            await self.dispatch(at, "plain", "普通提问")
+            await self.dispatch(at, "help", "/帮助")
+            await self.dispatch(full, "help", "/帮助")
             self.assertEqual(send.await_count, 2)
-            await dispatch(full, "command", "/任务列表", "friend")
+            await self.dispatch(full, "command", "/任务列表", "friend")
             self.assertEqual(send.await_count, 3)
-            await dispatch(full, "friend", "闲聊", "friend")
-            await dispatch(full, "other", "别人", mentions=[dict(
+            await self.dispatch(full, "friend", "闲聊", "friend")
+            await self.dispatch(full, "other", "别人", mentions=[dict(
                 scope="single", id="peer", member_openid="peer", username="other",
                 bot=True, is_you=False,
             )])
-            await dispatch(full, "all", "公告", mentions=[dict(scope="all", is_you=True, username="全体")])
-            await dispatch(full, "empty", "")
-            await dispatch(full, "wrong", "其它群", group_openid="other")
+            await self.dispatch(full, "all", "公告", mentions=[dict(scope="all", is_you=True, username="全体")])
+            await self.dispatch(full, "empty", "")
+            await self.dispatch(full, "wrong", "其它群", group_openid="other")
             await handle_event(self.bot, self.event("消息", bot=True, at=False))
             self.assertEqual(send.await_count, 3)
             ask.assert_awaited_once()
-            await dispatch(full, "mention", "有提及", mentions=[dict(
+            await self.dispatch(full, "mention", "有提及", mentions=[dict(
                 scope="single", id="me", member_openid="me", username="bot",
                 bot=True, is_you=True,
             )])
             self.assertEqual(ask.await_count, 2)
-            await dispatch(full, "join", "/申请", "newbie")
-            await dispatch(at, "join", "/申请", "newbie")
+            await self.dispatch(full, "join", "/申请", "newbie")
+            await self.dispatch(at, "join", "/申请", "newbie")
             self.assertEqual(send.await_count, 5)
             self.assertIn("申请编号", send.await_args.kwargs["content"])
             self.assertIn("received full text", (self.root / "group-delivery.log").read_text())
             private.assert_not_awaited()
             self.bot.post_c2c_messages.assert_not_awaited()
+
+    async def test_require_at_filters_before_authorization_and_backend_dispatch(self):
+        from nonebot_plugin_codex import plugin
+
+        await self.approve()
+        await self.approve("friend")
+        self.bot.self_info = Mock(id="me", username="bot")
+        send = self.bot.post_group_messages
+        plain = self.event("本人普通消息", at=False)
+        self.assertTrue(self.groups.accepts_plain(plain, plain.content))
+        backend = create_autospec(Backend, instance=True)
+        backend.send.return_value = "收到"
+        factory = Mock(return_value=backend)
+        groups = Groups(self.root, "APP_ID", "owner", require_at=True, backend_factory=factory)
+        full, at = "GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"
+        with patch.object(plugin, "groups", groups):
+            for text in ("本人普通消息", "/状态", "/帮助", "/申请"):
+                self.assertFalse(groups.accepts_plain(plain, text))
+            with patch.object(GroupMessageCreateEvent, "is_tome", return_value=True):
+                self.assertFalse(await plugin.group_message(self.bot, plain))
+            await self.dispatch(full, "plain", "本人普通消息")
+            await self.dispatch(full, "command", "/帮助")
+            await self.dispatch(full, "friend", "/任务列表", "friend")
+            await self.dispatch(full, "apply", "/申请", "newbie")
+            for kind in (full, at):
+                await self.dispatch(kind, kind + "-other", "别人", mentions=[dict(
+                    scope="single", id="peer", member_openid="peer", username="other",
+                    bot=True, is_you=False,
+                )])
+                await self.dispatch(kind, kind + "-all", "公告", mentions=[dict(
+                    scope="all", is_you=True, username="全体",
+                )])
+            factory.assert_not_called()
+            send.assert_not_awaited()
+            self.assertFalse(groups.pending)
+            self.assertFalse(groups.seen)
+
+            # Ignored full events must not consume IDs of later @ deliveries.
+            await self.dispatch(at, "plain", "本人普通消息")
+            await self.dispatch(at, "plain", "本人普通消息")
+            await self.dispatch(full, "plain", "本人普通消息", mentions=[dict(
+                scope="single", id="me", member_openid="me", username="bot",
+                bot=True, is_you=True,
+            )])
+            backend.send.assert_awaited_once()
+            factory.assert_called_once_with(groups.group_root())
+            await self.dispatch(at, "command", "/帮助")
+            await self.dispatch(at, "friend", "/任务列表", "friend")
+            self.assertEqual(send.await_count, 3)
+            await self.dispatch(full, "mention", "有提及", mentions=[dict(
+                scope="single", id="me", member_openid="me", username="bot",
+                bot=True, is_you=True,
+            )])
+            self.assertEqual(backend.send.await_count, 2)
+            await self.dispatch(at, "mention", "有提及")
+            self.assertEqual(backend.send.await_count, 2)
+            await self.dispatch(at, "outsider", "未授权提问", "newbie")
+            self.assertEqual(send.await_count, 4)
+            await self.dispatch(at, "apply", "/申请", "newbie")
+            self.assertIn("申请编号", send.await_args.kwargs["content"])
+            self.assertEqual(backend.send.await_count, 2)
+            self.bot.post_c2c_messages.assert_not_awaited()
+
+    async def test_require_at_survives_first_private_binding(self):
+        from nonebot.adapters.qq import C2CMessageCreateEvent
+        from nonebot_plugin_codex import plugin
+
+        event = C2CMessageCreateEvent(
+            id="pair", timestamp="2026-12-29T10:00:00+08:00",
+            author={"id": "owner", "user_openid": "owner"}, content="/绑定 example",
+        )
+        pair = Mock(directory=self.root)
+        pair.accept.return_value = True
+        owner_key = sha256(f"{plugin.app}:owner".encode()).hexdigest()
+        (self.root / f"workbench-{owner_key}.json").write_text("{}")
+        chat = Mock(owner=None, workbench=None)
+        with (
+            patch.object(plugin, "pair", pair),
+            patch.object(plugin, "chat", chat),
+            patch.object(plugin, "groups_enabled", True),
+            patch.object(plugin, "group_require_at", True),
+            patch.object(plugin, "groups", None),
+            patch.object(plugin, "reply") as reply,
+        ):
+            self.assertIsNone(plugin.configure_owner())
+            await plugin.receive(self.bot, event)
+            reply.assert_awaited_once()
+            self.assertTrue(plugin.groups.require_at)
+            self.assertIs(plugin.groups.workbench, chat.workbench)
+            self.assertIs(chat.workbench.backend, plugin.client)
+
+            # 已绑定用户重启时也应使用同一项目清单和开关。
+            chat.workbench = None
+            startup = plugin.configure_owner()
+            self.assertTrue(startup.require_at)
+            self.assertIs(startup.workbench, chat.workbench)
+            self.assertIs(startup.workbench.backend, plugin.client)
+            self.assertEqual(startup.path, plugin.groups.path)
 
     async def test_group_delivery_diagnostics_exclude_content_and_identifiers(self):
         from nonebot.adapters.qq.exception import ActionFailed

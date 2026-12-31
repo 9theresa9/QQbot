@@ -55,13 +55,25 @@ list_sessions = partial(session_index, sessions=client)
 chat = Chat(client, app, owner, owner_name)
 if pair and (pair.directory / "project.json").is_file():
     chat.project = Project(pair.directory / "project.json")
-if pair and owner:
-    owner_key = sha256(f"{app}:{owner}".encode()).hexdigest()
-    projects = pair.directory / f"workbench-{owner_key}.json"
-    if projects.is_file():
-        chat.workbench = Workbench(projects, backend=client)
 groups_enabled = pair is not None and getattr(cfg, "codex_groups", False) is True
-groups = Groups(pair.directory, app, owner, chat.workbench) if groups_enabled and owner else None
+group_require_at = str(getattr(cfg, "codex_group_require_at", False)).strip().lower() == "true"
+
+
+def configure_owner():
+    """启动和首次绑定共用同一份本人工作台与群聊配置。"""
+    if not pair or not chat.owner:
+        return None
+    if chat.workbench is None:
+        owner_key = sha256(f"{app}:{chat.owner}".encode()).hexdigest()
+        projects = pair.directory / f"workbench-{owner_key}.json"
+        if projects.is_file():
+            chat.workbench = Workbench(projects, backend=client)
+    if groups_enabled:
+        return Groups(pair.directory, app, chat.owner, chat.workbench, require_at=group_require_at)
+    return None
+
+
+groups = configure_owner()
 group_task = None
 
 
@@ -139,8 +151,7 @@ async def receive(bot: Bot, event: C2CMessageCreateEvent):
     if pair and text.startswith("/绑定 "):
         if pair.accept(event.get_user_id(), text):
             chat.owner = event.get_user_id()
-            if groups_enabled:
-                groups = Groups(pair.directory, app, chat.owner)
+            groups = configure_owner()
             await reply(
                 bot,
                 event,
@@ -235,10 +246,13 @@ async def group_message(bot: Bot, event: GroupMessageCreateEvent) -> bool:
         and event.author.bot is False
     ):
         return False
-    if event.is_tome():
+    if not groups.require_at and event.is_tome():
         return True
+    # 严格模式优先核对提及对象，只有专用 @ 事件可省略提及列表。
     if event.mentions:
         return any(m.scope == "single" and m.is_you for m in event.mentions)
+    if groups.require_at and isinstance(event, GroupAtMessageCreateEvent):
+        return True
     if any(seg.type.startswith("mention_") for seg in event.get_message()):
         return False
     return groups.accepts_plain(event, event.get_plaintext().strip())
